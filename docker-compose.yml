@@ -1,0 +1,39 @@
+# Despliegue genérico. Lo propio de cada servidor va en .env y, si el proxy HTTPS
+# corre en otro contenedor, en un docker-compose.override.yml (git ignora ambos).
+# Guía completa: docs/deploy.md
+services:
+  kotty-radio-mcp:
+    container_name: kotty-radio-mcp
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: kotty-radio-mcp:latest
+    restart: always
+    init: true
+    # MCP_AUTH_TOKEN (obligatorio), PUBLIC_BASE_URL y el resto de ajustes.
+    env_file: .env
+    environment:
+      - TZ=${TZ:-UTC}
+      # Dentro del contenedor (manda sobre .env)
+      - MCP_TRANSPORT=http
+      - HTTP_HOST=0.0.0.0
+      - HTTP_PORT=8787
+      # wsUrl que devuelve play_station: a donde se conectan los dispositivos (vía el proxy).
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:?define PUBLIC_BASE_URL en .env, p. ej. wss://radio.example.com}
+      # /mcp solo responde a estos nombres (más loopback): el nombre del servicio en la red
+      # de Docker. Por el dominio público, /mcp da 403.
+      - MCP_ALLOWED_HOSTS=${MCP_ALLOWED_HOSTS:-kotty-radio-mcp}
+      # API web para navegadores (/api/v1 y audio MP3 en /listen/): WEB_API=true y los
+      # orígenes permitidos en WEB_ALLOWED_ORIGINS (CSV), ambos en .env.
+      - WEB_API=${WEB_API:-false}
+      # Detrás de un proxy que pone X-Real-IP: los límites por cliente usan la IP real.
+      - WEB_TRUST_PROXY=${WEB_TRUST_PROXY:-true}
+    # Solo en 127.0.0.1, para un proxy en el mismo host. Si el proxy es otro contenedor,
+    # llega por la red de Docker a kotty-radio-mcp:8787 (ver docs/deploy.md).
+    ports:
+      - "127.0.0.1:${RADIO_PORT:-8787}:8787"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

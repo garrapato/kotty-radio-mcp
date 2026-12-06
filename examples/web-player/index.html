@@ -1,0 +1,527 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>kotty-radio-mcp · web player</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --fg: #1d1d1f;
+        --muted: #6e6e73;
+        --bg: #f5f5f7;
+        --card: #fff;
+        --accent: #0a66c2;
+        --border: #d2d2d7;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --fg: #f5f5f7;
+          --muted: #a1a1a6;
+          --bg: #111;
+          --card: #1c1c1e;
+          --accent: #4ea1ff;
+          --border: #3a3a3c;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font:
+          15px/1.5 system-ui,
+          -apple-system,
+          'Segoe UI',
+          sans-serif;
+        background: var(--bg);
+        color: var(--fg);
+        display: grid;
+        place-items: start center;
+        min-height: 100vh;
+        padding: 40px 16px;
+      }
+      main {
+        width: min(640px, 100%);
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 24px;
+      }
+      h1 {
+        font-size: 18px;
+        margin: 0 0 4px;
+      }
+      p.hint {
+        margin: 0 0 16px;
+        color: var(--muted);
+        font-size: 13px;
+      }
+      label {
+        display: block;
+        font-size: 13px;
+        color: var(--muted);
+        margin-bottom: 4px;
+      }
+      input {
+        width: 100%;
+        font:
+          13px ui-monospace,
+          Menlo,
+          monospace;
+        padding: 10px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: transparent;
+        color: inherit;
+      }
+      .row {
+        display: flex;
+        gap: 8px;
+        margin-top: 12px;
+      }
+      button {
+        font: inherit;
+        padding: 8px 18px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: transparent;
+        color: inherit;
+        cursor: pointer;
+      }
+      button.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #fff;
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      .now {
+        margin-top: 20px;
+        padding: 16px;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+      }
+      .now .title {
+        font-size: 17px;
+        font-weight: 600;
+        min-height: 1.5em;
+      }
+      .now .meta {
+        color: var(--muted);
+        font-size: 13px;
+      }
+      pre#log {
+        margin: 16px 0 0;
+        max-height: 160px;
+        overflow: auto;
+        font:
+          12px/1.4 ui-monospace,
+          Menlo,
+          monospace;
+        color: var(--muted);
+        white-space: pre-wrap;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>📻 kotty-radio-mcp · web player</h1>
+      <p class="hint">
+        Pega la <code>wsUrl</code> que devuelve la tool <code>play_station</code>. Formatos:
+        <code>mp3</code> u <code>opus</code> (MediaSource), <code>pcm16</code> y
+        <code>pcm16_24k_mono</code> (AudioWorklet) y <code>passthrough</code> si el navegador
+        soporta el códec original.
+      </p>
+
+      <label for="url">wsUrl</label>
+      <input id="url" placeholder="ws://localhost:8787/stream/…?token=…" spellcheck="false" />
+      <div class="row">
+        <button id="play" class="primary">▶ Reproducir</button>
+        <button id="stop" disabled>■ Parar</button>
+      </div>
+
+      <div class="now">
+        <div class="title" id="title">—</div>
+        <div class="meta" id="status">Desconectado</div>
+        <div class="meta" id="buffer"></div>
+      </div>
+      <audio id="audio" hidden></audio>
+      <pre id="log"></pre>
+    </main>
+
+    <script type="module">
+      const $ = (id) => document.getElementById(id);
+      const urlInput = $('url');
+      const playBtn = $('play');
+      const stopBtn = $('stop');
+      const audioEl = $('audio');
+
+      // ?ws=<wsUrl> pre-fills the field (handy when an agent opens this page).
+      const fromQuery = new URLSearchParams(location.search).get('ws');
+      if (fromQuery) urlInput.value = fromQuery;
+
+      const log = (msg) => {
+        const el = $('log');
+        el.textContent += `${new Date().toLocaleTimeString()}  ${msg}\n`;
+        el.scrollTop = el.scrollHeight;
+      };
+      const setStatus = (s) => ($('status').textContent = s);
+
+      /** @type {WebSocket | null} */
+      let ws = null;
+      /** @type {{ push(buf: ArrayBuffer): void, close(): void } | null} */
+      let sink = null;
+      let bytes = 0;
+      // Playback stats, also handy for automated checks (window.playerStats).
+      const stats = (window.playerStats = { buffered: 0, played: 0 });
+      const showBuffer = () =>
+        ($('buffer').textContent =
+          `Búfer: ${stats.buffered.toFixed(1)} s · ${(bytes / 1024).toFixed(0)} KiB recibidos`);
+
+      // ---------------------------------------------------------------------
+      // MediaSource sink (mp3 / opus-in-webm / passthrough codecs the browser knows)
+      // ---------------------------------------------------------------------
+      function createMseSink(mime) {
+        const MS = window.ManagedMediaSource || window.MediaSource;
+        if (!MS) throw new Error('Este navegador no soporta MediaSource');
+        if (!MS.isTypeSupported(mime)) {
+          throw new Error(`El navegador no soporta "${mime}" en MediaSource: pide format "mp3"`);
+        }
+        const ms = new MS();
+        if (window.ManagedMediaSource) audioEl.disableRemotePlayback = true;
+        audioEl.src = URL.createObjectURL(ms);
+        /** @type {ArrayBuffer[]} */
+        const queue = [];
+        /** @type {SourceBuffer | null} */
+        let sb = null;
+        let closed = false;
+
+        ms.addEventListener(
+          'sourceopen',
+          () => {
+            sb = ms.addSourceBuffer(mime);
+            // 'sequence': timestamps follow append order, so reconnections and
+            // late joins never leave gaps or overlaps.
+            sb.mode = 'sequence';
+            sb.addEventListener('updateend', pump);
+            pump();
+          },
+          { once: true },
+        );
+
+        function concat(parts) {
+          const size = parts.reduce((n, p) => n + p.byteLength, 0);
+          const out = new Uint8Array(size);
+          let o = 0;
+          for (const p of parts) {
+            out.set(new Uint8Array(p), o);
+            o += p.byteLength;
+          }
+          return out.buffer;
+        }
+
+        function pump() {
+          if (closed || !sb || sb.updating) return;
+          const b = sb.buffered;
+          const t = audioEl.currentTime;
+          // Keep memory bounded: drop audio more than 30 s behind the playhead.
+          if (b.length && t - b.start(0) > 30) {
+            sb.remove(b.start(0), t - 10);
+            return; // continues on 'updateend'
+          }
+          // Live: if we fell > 8 s behind the edge, jump close to it.
+          if (b.length && b.end(b.length - 1) - t > 8) {
+            audioEl.currentTime = b.end(b.length - 1) - 1;
+          }
+          if (!queue.length) return;
+          const data = concat(queue.splice(0));
+          try {
+            sb.appendBuffer(data);
+          } catch (err) {
+            if (err.name === 'QuotaExceededError' && b.length) {
+              queue.unshift(data);
+              sb.remove(b.start(0), Math.max(b.start(0) + 1, t - 2));
+            } else {
+              log(`MSE: ${err.message}`);
+            }
+          }
+          if (audioEl.paused) audioEl.play().catch(() => {});
+        }
+
+        audioEl.ontimeupdate = () => {
+          const b = audioEl.buffered;
+          stats.buffered = b.length ? b.end(b.length - 1) - audioEl.currentTime : 0;
+          stats.played = audioEl.currentTime;
+          showBuffer();
+        };
+
+        return {
+          push(buf) {
+            queue.push(buf);
+            pump();
+          },
+          close() {
+            closed = true;
+            audioEl.pause();
+            audioEl.removeAttribute('src');
+            audioEl.load();
+          },
+        };
+      }
+
+      // ---------------------------------------------------------------------
+      // PCM sink (s16le interleaved) -> AudioWorklet ring buffer
+      // ---------------------------------------------------------------------
+      const WORKLET = `
+        class PcmPlayer extends AudioWorkletProcessor {
+          constructor(opts) {
+            super();
+            const { channels, capacity, prebuffer } = opts.processorOptions;
+            this.ch = channels;
+            this.cap = capacity;
+            this.pre = prebuffer;
+            this.buf = Array.from({ length: channels }, () => new Float32Array(capacity));
+            this.r = 0; this.w = 0; this.size = 0;
+            this.playing = false;
+            this.frames = 0;
+            this.played = 0;
+            this.port.onmessage = (e) => this.write(e.data);
+          }
+          write(chans) {
+            const n = chans[0].length;
+            // Latency cap: overwrite the oldest audio when full.
+            const overflow = this.size + n - this.cap;
+            if (overflow > 0) { this.r = (this.r + overflow) % this.cap; this.size -= overflow; }
+            for (let i = 0; i < n; i++) {
+              for (let c = 0; c < this.ch; c++) this.buf[c][this.w] = chans[c][i];
+              this.w = (this.w + 1) % this.cap;
+            }
+            this.size += n;
+          }
+          process(_in, outputs) {
+            const out = outputs[0];
+            const n = out[0].length;
+            if (!this.playing && this.size >= this.pre) this.playing = true;
+            if ((this.frames += n) >= sampleRate / 2) {
+              this.frames = 0;
+              this.port.postMessage({ buffered: this.size / sampleRate, played: this.played / sampleRate });
+            }
+            if (!this.playing || this.size < n) {
+              this.playing = false; // underrun: wait for prebuffer again
+              return true;          // outputs are zero-filled
+            }
+            this.played += n;
+            for (let i = 0; i < n; i++) {
+              for (let c = 0; c < out.length; c++) out[c][i] = this.buf[Math.min(c, this.ch - 1)][this.r];
+              this.r = (this.r + 1) % this.cap;
+            }
+            this.size -= n;
+            return true;
+          }
+        }
+        registerProcessor('pcm-player', PcmPlayer);
+      `;
+
+      async function createPcmSink(sampleRate, channels, ctx) {
+        const url = URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' }));
+        await ctx.audioWorklet.addModule(url);
+        URL.revokeObjectURL(url);
+        const node = new AudioWorkletNode(ctx, 'pcm-player', {
+          numberOfInputs: 0,
+          outputChannelCount: [channels],
+          processorOptions: {
+            channels,
+            capacity: ctx.sampleRate * 4, // 4 s max latency
+            prebuffer: Math.round(ctx.sampleRate * 0.3),
+          },
+        });
+        node.connect(ctx.destination);
+        node.port.onmessage = (e) => {
+          stats.buffered = e.data.buffered;
+          stats.played = e.data.played;
+          showBuffer();
+        };
+        const frameBytes = 2 * channels;
+        /** @type {Uint8Array} */
+        let rest = new Uint8Array(0);
+
+        // The worklet runs at the AudioContext rate: resample the stream to it
+        // (linear interpolation, state kept across chunks). E.g. 24 kHz -> 48 kHz.
+        const step = sampleRate / ctx.sampleRate; // input samples per output sample
+        let pos = 0; // fractional read position, relative to the current chunk
+        let prev = new Float32Array(channels); // last input sample of the previous chunk
+        function resample(chans) {
+          if (step === 1) return chans;
+          const n = chans[0].length;
+          // Outputs need the sample to the right, so stop before x = n - 1;
+          // the rest is interpolated with the next chunk (via prev).
+          const outLen = Math.max(0, Math.ceil((n - 1 - pos) / step));
+          const out = chans.map(() => new Float32Array(outLen));
+          for (let i = 0; i < outLen; i++) {
+            const x = pos + i * step; // in [-1, n): -1 means "prev"
+            const i0 = Math.floor(x);
+            const f = x - i0;
+            for (let c = 0; c < channels; c++) {
+              const a = i0 < 0 ? prev[c] : chans[c][i0];
+              const b = chans[c][i0 + 1];
+              out[c][i] = a + (b - a) * f;
+            }
+          }
+          pos = pos + outLen * step - n; // in [-1, 0): next chunk starts between prev and [0]
+          prev = Float32Array.from(chans, (ch) => ch[n - 1]);
+          return out;
+        }
+
+        return {
+          push(buf) {
+            let bytesIn = new Uint8Array(buf);
+            if (rest.length) {
+              const joined = new Uint8Array(rest.length + bytesIn.length);
+              joined.set(rest);
+              joined.set(bytesIn, rest.length);
+              bytesIn = joined;
+            }
+            const frames = Math.floor(bytesIn.length / frameBytes);
+            rest = bytesIn.slice(frames * frameBytes);
+            if (!frames) return;
+            const view = new DataView(bytesIn.buffer, bytesIn.byteOffset, frames * frameBytes);
+            const chans = Array.from({ length: channels }, () => new Float32Array(frames));
+            for (let i = 0; i < frames; i++) {
+              for (let c = 0; c < channels; c++) {
+                chans[c][i] = view.getInt16((i * channels + c) * 2, true) / 32768;
+              }
+            }
+            const out = resample(chans);
+            node.port.postMessage(
+              out,
+              out.map((a) => a.buffer),
+            );
+          },
+          close() {
+            node.disconnect();
+            ctx.close();
+          },
+        };
+      }
+
+      // ---------------------------------------------------------------------
+      // WebSocket protocol
+      // ---------------------------------------------------------------------
+      async function start() {
+        const url = urlInput.value.trim();
+        if (!/^wss?:\/\//.test(url)) {
+          setStatus('La URL debe empezar por ws:// o wss://');
+          return;
+        }
+        stop();
+        playBtn.disabled = true;
+        stopBtn.disabled = false;
+        bytes = 0;
+        stats.buffered = 0;
+        stats.played = 0;
+        $('title').textContent = '—';
+        setStatus('Conectando…');
+
+        // Created inside the click handler so autoplay policies allow it.
+        const pcmCtx = new AudioContext({ sampleRate: 48000 });
+        let pcmCtxUsed = false;
+        audioEl.play().catch(() => {}); // unlock <audio> during the gesture
+
+        /** @type {ArrayBuffer[]} */
+        const early = []; // binary that arrives while the sink is being created
+        let sinkPending = false;
+
+        ws = new WebSocket(url);
+        ws.binaryType = 'arraybuffer';
+        ws.onopen = () => log('conectado');
+        ws.onmessage = async (ev) => {
+          if (typeof ev.data !== 'string') {
+            bytes += ev.data.byteLength;
+            if (sink) sink.push(ev.data);
+            else if (sinkPending) early.push(ev.data);
+            return;
+          }
+          const msg = JSON.parse(ev.data);
+          switch (msg.type) {
+            case 'ready':
+              setStatus(`En directo · ${msg.format} · ${msg.mime}`);
+              log(`ready ${msg.format} ${msg.mime}`);
+              sinkPending = true;
+              try {
+                if (msg.format.startsWith('pcm16')) {
+                  pcmCtxUsed = true;
+                  if (pcmCtx.sampleRate !== msg.sampleRate) {
+                    log(`remuestreo ${msg.sampleRate} Hz → ${pcmCtx.sampleRate} Hz`);
+                  }
+                  sink = await createPcmSink(msg.sampleRate, msg.channels, pcmCtx);
+                  await pcmCtx.resume();
+                } else {
+                  sink = createMseSink(msg.mime);
+                }
+                for (const b of early.splice(0)) sink.push(b);
+              } catch (err) {
+                setStatus(err.message);
+                log(err.message);
+                stop();
+              }
+              if (!pcmCtxUsed) pcmCtx.close();
+              break;
+            case 'metadata':
+              $('title').textContent = msg.title;
+              log(`♪ ${msg.title}`);
+              break;
+            case 'reconnecting':
+              setStatus(`Reconectando con la emisora (intento ${msg.attempt})…`);
+              break;
+            case 'error':
+              setStatus(`Error: ${msg.code}`);
+              log(`error ${msg.code}: ${msg.message}`);
+              break;
+            case 'ended':
+              log(`fin: ${msg.reason}`);
+              break;
+            default:
+          }
+        };
+        ws.onclose = (ev) => {
+          log(
+            `cerrado (${ev.code}${ev.reason ? ` ${ev.reason}` : ''}), ${(bytes / 1024).toFixed(0)} KiB`,
+          );
+          if (ev.code === 1006 && !bytes) {
+            setStatus('No se pudo conectar: ¿sesión caducada, token o Origin no permitido?');
+          } else if (ev.code !== 1000) {
+            setStatus(`Desconectado (${ev.code})`);
+          } else {
+            setStatus('Desconectado');
+          }
+          teardown();
+        };
+      }
+
+      function teardown() {
+        audioEl.ontimeupdate = null;
+        $('buffer').textContent = '';
+        sink?.close();
+        sink = null;
+        ws = null;
+        playBtn.disabled = false;
+        stopBtn.disabled = true;
+      }
+
+      function stop() {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'stop' }));
+          ws.close(1000);
+        }
+        teardown();
+      }
+
+      playBtn.addEventListener('click', start);
+      stopBtn.addEventListener('click', stop);
+      urlInput.addEventListener('keydown', (e) => e.key === 'Enter' && start());
+    </script>
+  </body>
+</html>

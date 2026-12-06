@@ -1,0 +1,8 @@
+node_modules/
+coverage/
+.env
+*.log
+.DS_Store
+
+# Ajustes propios de cada servidor (redes del proxy, etc.)
+docker-compose.override.yml
